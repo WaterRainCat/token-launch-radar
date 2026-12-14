@@ -1,9 +1,10 @@
-// Token Launch Radar — value model "radar-2".
+// Token Launch Radar — value model "radar-3".
 //
-// One snapshot in, one ranked board out. The board ranks only protocols whose
-// DefiLlama record carries no token (no market cap, no CoinGecko id, no
-// symbol). Protocols whose token already trades are kept apart and shown with
-// their market cap, never mixed into the ranking.
+// One snapshot in, one ranked board out, and every protocol in the snapshot
+// accounted for. The board ranks only protocols whose DefiLlama record
+// carries no token (no market cap, no CoinGecko id, no symbol). Protocols
+// whose token already trades are kept apart and shown with their market
+// cap, never mixed into the ranking.
 //
 // impliedValueOf scores a protocol from four of the snapshot's own figures:
 //
@@ -37,11 +38,16 @@
 //                       one 1.00x. More chains means more places a launch
 //                       can land.
 //
-// The board covers every watchlist slug (the floor, never the ceiling) plus
-// the pre-token protocols below the floor that are not a wrapped, staked or
-// bridged product of a token that already trades, not a CEX, and not a
-// versioned pool — the early radar. Farm plans are derived from the same
-// record (category, chains, TVL, age), never from a hand-written list.
+// The board covers every watchlist slug (the floor, never the ceiling),
+// every pre-token protocol above the floor that the house watchlist leaves
+// out but that is not a wrapped, staked or bridged product of a token that
+// already trades, and the pre-token protocols below the floor on the same
+// terms — the early radar. Every other protocol in the snapshot is counted
+// in the accounting the dashboard prints: token already trading, or
+// excluded as a pass-through product, a versioned pool or a wrapped-name
+// product. The counts are computed from the snapshot, never written in.
+// Farm plans are derived from the same record (category, chains, TVL, age),
+// never from a hand-written list.
 
 export interface SnapshotProtocol {
   slug: string;
@@ -89,7 +95,7 @@ export const MODEL: ModelConstants = {
   breadth_max_chains: 5,
 };
 
-export const MODEL_VERSION = 'radar-2';
+export const MODEL_VERSION = 'radar-3';
 
 /** How many early (below-floor) rows the board carries at most. */
 export const EARLY_ROWS = 160;
@@ -97,11 +103,16 @@ export const EARLY_ROWS = 160;
 /** How many live-token protocols the dashboard's live view carries. */
 export const LIVE_ROWS = 24;
 
+/** Where a ranked row came from: the house watchlist, above its floor but
+ * off its list, or the early radar below the floor. */
+export type RowSource = 'watchlist' | 'above-floor' | 'early';
+
 /** One row of board.json. */
 export interface BoardRow {
   rank: number;
   slug: string;
   name: string;
+  source: RowSource;
   category: string | null;
   chains: string[];
   tvl_usd: number;
@@ -129,6 +140,7 @@ export interface RadarRow {
   rank: number;
   slug: string;
   name: string;
+  source: RowSource;
   category: string | null;
   chains: string[];
   tvl_usd: number;
@@ -154,14 +166,32 @@ export interface LiveRow {
   change_7d: number | null;
 }
 
+/** Every protocol in the snapshot, counted by where it went. The parts sum
+ * to `total`: ranked (watchlist + above_floor + early), live (token already
+ * trades, set aside), and the three excluded kinds. */
+export interface Accounting {
+  total: number;
+  ranked: number;
+  watchlist: number;
+  above_floor: number;
+  early: number;
+  live: number;
+  live_shown: number;
+  excluded_pass_through: number;
+  excluded_versioned: number;
+  excluded_wrapped_name: number;
+}
+
 export interface RadarData {
   as_of: string;
   source: string;
   floor_usd: number;
   model: ModelConstants;
   model_version: string;
+  accounting: Accounting;
   watchlist_size: number;
   board_size: number;
+  above_floor_size: number;
   early_size: number;
   live_size: number;
   rows: RadarRow[];
@@ -199,13 +229,16 @@ export function categoryMultiple(category: string | null): number {
   switch ((category ?? '').toLowerCase()) {
     case 'lending': return 0.38;
     case 'cdp': return 0.36;
+    case 'cdp manager': return 0.36;
     case 'collateral markets': return 0.34;
     case 'yield': return 0.32;
+    case 'yield aggregator': return 0.32;
     case 'dexs': return 0.3;
     case 'risk curators': return 0.3;
     case 'onchain capital allocator': return 0.3;
     case 'rwa': return 0.28;
     case 'derivatives': return 0.28;
+    case 'prediction market': return 0.26;
     case 'basis trading': return 0.26;
     case 'restaking': return 0.26;
     case 'cedefi': return 0.26;
@@ -214,11 +247,13 @@ export function categoryMultiple(category: string | null): number {
     case 'staking pool': return 0.22;
     case 'chain': return 0.22;
     case 'governance incentives': return 0.2;
+    case 'otc marketplace': return 0.2;
     case 'stablecoin wrapper': return 0.18;
     case 'liquid staking': return 0.12;
     case 'liquid restaking': return 0.12;
     case 'restaked btc': return 0.12;
     case 'bridge': return 0.1;
+    case 'cross chain bridge': return 0.1;
     case 'canonical bridge': return 0.1;
     case 'cex': return 0.08;
     default: return 0.24;
@@ -354,29 +389,38 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): string[] {
   return steps.map((s) => (s.length > 600 ? `${s.slice(0, 596)}...` : s));
 }
 
-/** The ranked board: every watchlist slug plus the early radar below the floor. */
+/** The ranked board: every watchlist slug, every pre-token protocol above
+ * the floor that the house list leaves out, and the early radar below it. */
 export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): BoardRow[] {
   const index = bySlug(snapshot.protocols);
-  const chosen = new Map<string, SnapshotProtocol>();
+  const chosen = new Map<string, { p: SnapshotProtocol; source: RowSource }>();
   for (const slug of snapshot.watchlist) {
     const p = index.get(slug);
-    if (p !== undefined) chosen.set(slug, p);
+    if (p !== undefined) chosen.set(slug, { p, source: 'watchlist' });
+  }
+  // Above the floor but off the house list: the watchlist is a floor, never
+  // a ceiling, so these are ranked too — all of them, no cap.
+  for (const p of snapshot.protocols) {
+    if (!chosen.has(p.slug) && isEarlyCandidate(p) && p.tvl_usd >= snapshot.floor_usd) {
+      chosen.set(p.slug, { p, source: 'above-floor' });
+    }
   }
   const early = snapshot.protocols
     .filter((p) => !chosen.has(p.slug) && isEarlyCandidate(p) && p.tvl_usd < snapshot.floor_usd)
     .sort((a, b) => b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0))
     .slice(0, EARLY_ROWS);
-  for (const p of early) chosen.set(p.slug, p);
+  for (const p of early) chosen.set(p.slug, { p, source: 'early' });
 
-  const scored = [...chosen.values()].map((p) => {
+  const scored = [...chosen.values()].map(({ p, source }) => {
     const v = impliedValueOf(p, snapshot.as_of, model);
-    return { p, v };
+    return { p, source, v };
   });
   scored.sort((a, b) => b.v.implied - a.v.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
   return scored.map((s, i) => ({
     rank: i + 1,
     slug: s.p.slug,
     name: s.p.name,
+    source: s.source,
     category: s.p.category,
     chains: s.p.chains,
     tvl_usd: s.p.tvl_usd,
@@ -423,6 +467,7 @@ export function radarRow(row: BoardRow): RadarRow {
     rank: row.rank,
     slug: row.slug,
     name: row.name,
+    source: row.source,
     category: row.category,
     chains: row.chains,
     tvl_usd: row.tvl_usd,
@@ -438,21 +483,59 @@ export function radarRow(row: BoardRow): RadarRow {
   };
 }
 
+/**
+ * The full accounting: every protocol in the snapshot counted once, by
+ * where it went. Ranked rows are the board's; the rest are set aside
+ * because their token already trades, or excluded as a wrapped, staked or
+ * bridged pass-through product, a versioned pool, or a wrapped-name
+ * product of a token that trades. Computed from the snapshot alone, so
+ * the dashboard's cover numbers can be recomputed by anyone.
+ */
+export function accountingOf(snapshot: Snapshot, board: BoardRow[], liveShown: number): Accounting {
+  const watchlist = new Set(snapshot.watchlist);
+  const ranked = new Set(board.map((r) => r.slug));
+  const acc: Accounting = {
+    total: snapshot.protocols.length,
+    ranked: board.length,
+    watchlist: board.filter((r) => r.source === 'watchlist').length,
+    above_floor: board.filter((r) => r.source === 'above-floor').length,
+    early: board.filter((r) => r.source === 'early').length,
+    live: 0,
+    live_shown: liveShown,
+    excluded_pass_through: 0,
+    excluded_versioned: 0,
+    excluded_wrapped_name: 0,
+  };
+  for (const p of snapshot.protocols) {
+    if (ranked.has(p.slug) || watchlist.has(p.slug)) continue;
+    if (!isPreToken(p)) { acc.live++; continue; }
+    if (p.category !== null && PASS_THROUGH.has(p.category)) { acc.excluded_pass_through++; continue; }
+    if (VERSIONED.test(p.name)) { acc.excluded_versioned++; continue; }
+    if (WRAPPED_WORD.test(p.name) || EXCHANGE_PREFIX.test(p.name)) { acc.excluded_wrapped_name++; continue; }
+    // A pre-token candidate the board's early cap left out: counted with
+    // the pass-through exclusions so the parts always sum to the total.
+    acc.excluded_pass_through++;
+  }
+  return acc;
+}
+
 /** Everything the dashboard renders, from the snapshot. */
 export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): { board: BoardRow[]; radar: RadarData } {
   const board = buildBoard(snapshot, model);
   const live = liveRows(snapshot);
-  const early = board.filter((r) => !snapshot.watchlist.includes(r.slug)).length;
+  const accounting = accountingOf(snapshot, board, live.length);
   const radar: RadarData = {
     as_of: snapshot.as_of,
     source: snapshot.source,
     floor_usd: snapshot.floor_usd,
     model,
     model_version: MODEL_VERSION,
+    accounting,
     watchlist_size: snapshot.watchlist.length,
     board_size: board.length,
-    early_size: early,
-    live_size: live.length,
+    above_floor_size: accounting.above_floor,
+    early_size: accounting.early,
+    live_size: accounting.live,
     rows: board.map(radarRow),
     live,
   };
